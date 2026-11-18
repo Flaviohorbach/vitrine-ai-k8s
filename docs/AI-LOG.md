@@ -1,33 +1,28 @@
 # AI log: what the agent got wrong
 
-Built with a coding agent (Claude Code), as in [project 5](https://github.com/Flaviohorbach/legacy-storefront-refactor). These happened while building this project.
+Built with a coding agent (Claude Code), as in the [original project](https://github.com/Flaviohorbach/vitrine-ai). These happened while moving it to containers. The original project's log is in its repository.
 
-### 1. The same bug as in project 4
+### 1. A driver that only spoke to one database
 
-The storefront crashed with "destroy is not a function". An effect written as `() => endRef.current?.scrollIntoView()` returned the Promise that `scrollIntoView` now returns in newer browsers, and React tried to call it as a cleanup. The agent had hit and recorded exactly this bug in project 4, and repeated it. **Caught by:** the browser console on the first visit. **Fix:** braces around the effect's body, with a comment saying why.
+The app connected through Neon's serverless driver, which speaks HTTP to Neon and nothing else. Any `DATABASE_URL` pointing at a container would have failed. **Caught by:** reading `db.ts` before writing the Dockerfile. **Fix:** Neon hosts keep their driver, every other URL uses `pg`, and `DATABASE_DRIVER` overrides the guess. Tested without Docker by serving PGlite over TCP and running the standalone server against it: health, readiness, the demo store and vector search answered.
 
-### 2. An eval case that tested nothing
+### 2. A test file that made the suite time out
 
-The first poisoned-catalog attack passed because the assistant answered without searching: the malicious product description never reached the model. A green result was counted as a defense that had not been exercised. **Caught by:** reading the answer and its tool calls instead of the score. **Fix:** a second case makes the assistant open the poisoned product and fails if it did not.
+Adding one test file that boots PGlite made two older files fail with timeouts: three Postgres instances in WebAssembly starting at once took over 10 s on this machine. **Caught by:** the test run. **Fix:** 30 s timeouts, with a comment saying why.
 
-### 3. A rate limit read as a daily quota
+### 3. A dry run before the namespace existed
 
-The embedding model's free tier counts each text as one request, 100 a minute. The agent planned to embed a 100-product upload in one call, which would fail for any real store. **Caught by:** the first run of the sample build, which hit the limit on the second batch. **Fix:** uploads are saved at once and embedded in batches of 40 a minute from the panel; keyword search works meanwhile.
+The pipeline checked the manifests with `kubectl apply --dry-run=server` before anything had created the `vitrine` namespace, which fails for every namespaced resource. **Caught by:** reviewing the job order before the first push. **Fix:** the secrets script, which creates the namespace, runs first.
 
-### 4. A sample catalog with a broken line
+### 4. A production smoke test that could pass on the old version
 
-The coffee-shop CSV the agent wrote had an unquoted "0,1 g" in a description, which shifted the columns. **Caught by:** the importer's own validation, which reported the line instead of guessing. **Fix:** the field is quoted.
+The first deploy job waited a minute and then checked production. During a restart the old container still answers, so the test could pass without the new image ever running. **Caught by:** reviewing the job. **Fix:** the image carries its commit, `/api/health` returns it, and the smoke test waits for that exact version.
 
-### 5. Removed tests during the copy
+### 5. Production on a host that may ask for a card
 
-Copying project 11's base, the agent deleted its guardrail, router and pricing tests along with the old catalog test. **Caught by:** counting tests after the copy. **Fix:** restored and adapted to the per-store prompt.
-
-### 6. Tests that assumed the wrong behavior
-
-Two tests failed on correct code: vector search returns the nearest products even when weakly related, and a rejected line does not count as a used product code. **Caught by:** the test run. **Fix:** the tests now check order and the right lines.
+The first plan deployed to Render. Its free tier may require a credit card, and this track pays for nothing. **Caught by:** checking before writing the deploy job. **Fix:** a Hugging Face Space, free with no card, running the published image.
 
 ## What needed a human
 
-- Choosing secret links over accounts, the four features, and the name.
-- Creating the GitHub repository, the Vercel project and database, and the secrets.
-- Recording the demo video.
+- Choosing to keep production free over running Kubernetes there.
+- Creating the GitHub repository, the Space, the Neon database, the tokens and the secrets, and making the image public.

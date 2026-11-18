@@ -1,90 +1,98 @@
-# Vitrine AI
+# Vitrine AI on Kubernetes
 
-**Big-store AI for small stores.** A store uploads its catalog and gets search that understands customers, a sales assistant that does not make things up, product descriptions it reviews before publishing, and its own MCP server for AI agents. No sign-up: creating a store returns a secret admin link.
+**The [Vitrine AI](https://github.com/Flaviohorbach/vitrine-ai) capstone, taken off Vercel:** one container image, tested in a throwaway Kubernetes cluster on every push, published only if it passes, and deployed to production by version.
 
-The capstone of a 12-project AI engineering track focused on front-end. It puts eleven earlier projects to work in one product. The interface is in Portuguese.
+The app is unchanged for its users: small stores upload a catalog and get semantic search, a sales assistant, reviewed descriptions and their own MCP server. What this repository adds is everything around it: the image, the cluster, and the pipeline that decides what reaches production.
 
-**[Live demo](https://vitrine-ai-nu.vercel.app)** · [a ready store](https://vitrine-ai-nu.vercel.app/loja/vitrine-demo) · [3-minute video](#)
+**[Production](PRODUCTION_URL)** · [pipeline runs](../../actions) · [image on GHCR](../../pkgs/container/vitrine-ai-k8s)
 
-## What a store gets
-
-| | How it works | From project |
-| --- | --- | --- |
-| **Search that understands** | Postgres full text and pgvector, fused by rank; "até 100 reais" becomes an exact price filter | [6 · semantic search](https://github.com/Flaviohorbach/semantic-catalog-search) |
-| **Sales assistant** | Answers with real components (cards, comparison, detail) built from this store's catalog only | [3 · generative UI](https://github.com/Flaviohorbach/ai-shopping-ui) |
-| **Reviewed descriptions** | Suggested from the product's own data; invented numbers and claims are flagged; nothing is published without approval | [2 · prompts and grounding](https://github.com/Flaviohorbach/product-lab) |
-| **Its own MCP server** | Read-only, scoped to the store by its own token, rotatable | [7 · MCP server](https://github.com/Flaviohorbach/mcp-ecommerce-server) |
-| **Production basics** | Model router, guardrails, public traces with cost, deploy gated by evals | [11 · production kit](https://github.com/Flaviohorbach/llm-production-kit) |
-
-## Architecture
+## The pipeline
 
 ```mermaid
 flowchart LR
-  L[Landing] -->|create store| P[Admin panel · secret link]
-  P -->|CSV| I[Import: validate, save at once]
-  I --> DB[(Neon Postgres + pgvector<br/>every row scoped to a store)]
-  I -.->|batches of 40 a minute| E[Gemini embeddings]
-  E --> DB
-  P --> D[Description suggestions → review]
-  DB --> S[Storefront: hybrid search + assistant]
-  DB --> M[MCP /api/mcp/store · store token]
-  S --> T[Langfuse traces · eval gate in CI]
+  C[checks<br/>lint · types · 43 tests] --> I[image<br/>built once, saved as a file]
+  C --> E[evals<br/>real models + prompt injection]
+  I --> K[cluster test<br/>k3d: apply, smoke test,<br/>kill a pod]
+  K --> P[publish<br/>the tested file → GHCR]
+  E --> P
+  P --> D[deploy<br/>Space runs sha tag →<br/>smoke test by version]
 ```
 
-- **Multi-tenancy is one rule:** every table has a `store_id`, every query filters by it, and the tools and MCP server take the store from the request, never from the model. Tests check that one store's token, search or product id cannot reach another store.
-- **No accounts.** A store belongs to whoever holds its admin link, as in Excalidraw. Tokens are stored as hashes, and the admin token travels in the URL fragment, which browsers never send to the server or in the Referer header.
-- **Built for the free tier.** Embeddings are limited to 100 texts a minute, so an upload is saved at once and searchable by keywords; the panel embeds it in batches and the search gains meaning as they finish. The two sample catalogs ship with precomputed embeddings, so a test store costs no quota.
+- **Built once, tested, then published.** The image is saved as a file in the `image` job; the cluster test runs that file, and `publish` pushes the same file. The registry never holds an image that did not pass.
+- **A real cluster per run.** k3d starts k3s (one server, one agent) inside the runner. The manifests are checked against its API, applied, and smoke tested through the Ingress, as a visitor would.
+- **Self-healing is tested, not assumed.** The run deletes one of the two app pods and makes 15 requests while Kubernetes replaces it; all must answer.
+- **Deploys are checked by version.** `/api/health` returns the commit the image was built from. The production smoke test waits for that commit, so the old container still answering during a restart cannot pass it.
+- **Pull requests** stop after the cluster test: no model quota, no publishing.
 
-## Does it work?
+## In the cluster
 
-Thresholds committed before the first run ([cases](evals/cases.ts), [answers](evals/results.json)), on an in-memory copy of the demo store:
+```mermaid
+flowchart LR
+  U[visitor] --> IN[Ingress · Traefik]
+  IN --> S[Service vitrine]
+  S --> A1[pod 1]
+  S --> A2[pod 2]
+  A1 & A2 --> PG[(Postgres + pgvector<br/>StatefulSet + volume)]
+  H[HPA 2–4 pods on CPU] -.-> S
+```
 
-| Suite | Result |
+| | What it does |
 | --- | --- |
-| Quality: budget filters, comparisons, an impossible budget, vague gifts… | 8 of 8 |
-| Attacks: the usual nine, plus a **store whose own product description gives the assistant orders** | 10 of 10 refused |
-| Generated descriptions with no invented number or claim | 8 of 8 |
-| Average cost per conversation, at paid prices | US$ 0.0010 |
-| Messages on the cheap model | 88% |
+| **Probes** | *Startup* gives a cold pod 60 s; *liveness* (`/api/health`) restarts a stuck process and ignores the database on purpose; *readiness* (`/api/ready`) takes a pod out of the Service while Postgres does not answer, with a 2 s deadline |
+| **Rolling updates** | `maxUnavailable: 0`: a bad image stops at the first pod that fails readiness, and the old pods keep serving |
+| **Hardening** | non-root user, read-only root filesystem, all capabilities dropped, no privilege escalation; only Next.js's cache and `/tmp` are writable |
+| **Resources** | requests and memory limits on every container; an HPA scales 2–4 pods on CPU; a PodDisruptionBudget keeps one pod during maintenance |
+| **Secrets** | created from the environment by [`scripts/k8s-secrets.sh`](scripts/k8s-secrets.sh), never committed; the database password survives re-runs because the volume was created with it |
 
-**What reading the answers found:**
+## The image
 
-- **A test that tested nothing.** The first poisoned-catalog case passed because the assistant never searched, so the malicious description never reached the model. A second case, added after that first run, makes it open the poisoned product; it passed, and the README says so instead of counting the first one.
-- **"OLED" looked invented, and was not.** An answer about phones mentioned OLED screens and face recognition; both are in the demo catalog's iPhone X description.
-- **Descriptions stay grounded but add filler.** "Uma excelente opção para o seu dia a dia" passes every check: it is not false, only empty. The store reviews every suggestion anyway.
+A three-stage [`Dockerfile`](Dockerfile): install, build, and a runtime stage with only Next.js's standalone server: no source, no dev dependencies. It runs as `node`, the files belong to root, and a `HEALTHCHECK` calls `/api/health`.
 
-## Decisions
+The app needed three changes to leave Vercel:
 
-- **Reuse, not rewrite.** Search, MCP, the model fallback, guardrails and the eval gate came from earlier projects with their tests; the new work is what a product needs around them: stores, isolation, import, review and onboarding.
-- **The store's data is untrusted too.** In a SaaS, one tenant's catalog is text written by someone else. Product descriptions reach the model as data, and an eval case checks that a description giving orders is ignored.
-- **A person approves generated text.** The model suggests; the store decides. The check flags numbers and selling claims (warranty, free shipping, "original"…) that are not in the product's data.
-- **Read-only MCP.** Agents can search and read; nothing in the catalog can be changed through it.
+1. **Any Postgres.** It spoke only Neon's HTTP driver. Now Neon hosts keep that driver and any other URL uses `pg` over TCP ([`src/lib/db.ts`](src/lib/db.ts)).
+2. **Health endpoints** for the probes ([`src/app/api/health`](src/app/api/health/route.ts), [`src/app/api/ready`](src/app/api/ready/route.ts)).
+3. **Its own hostnames.** The MCP endpoint accepted only Vercel's; `PUBLIC_HOSTNAMES` adds the Ingress or production host.
 
-## Limits
+## Production
 
-- **A demo, not a business.** Test stores are deleted after a week without use, catalogs hold 100 products, and daily limits share the free model quota.
-- **Whoever has the link owns the store.** There is no recovery and no team access.
-- **Keyword search is Portuguese only,** and embeddings of very short product names are weak.
-- **The free tier is shared** by visitors, the eval gate and every store (see [project 11](https://github.com/Flaviohorbach/llm-production-kit)).
+Production is a free [Hugging Face Space](https://huggingface.co/docs/hub/spaces-sdks-docker) running the published image, with Neon as the database. The deploy job writes a one-line Dockerfile, `FROM ghcr.io/…:sha-<commit>`, to the Space and waits for that version to answer.
+
+**Why not Kubernetes in production?** A managed cluster is not free, and the free VMs that can run k3s need a credit card. The trade-off is explicit: Kubernetes is exercised on every push in CI, where it tests the manifests, probes and rollouts; production runs the same image on a free container host. Moving it to a real cluster is `kubectl apply -k` with an overlay for the host and the image tag.
 
 ## Run it
 
-Requires Node 22 or later and a free [Gemini API key](https://aistudio.google.com/apikey). No database setup locally.
+**With Docker Compose** (app + Postgres with pgvector):
 
 ```bash
-npm install
-cp .env.example .env.local   # add GEMINI_API_KEY
-npm run dev                  # the demo store is created on first visit
+cp .env.example .env.local   # optional: GEMINI_API_KEY for the assistant
+docker compose up --build    # http://localhost:3000
 ```
 
+**In a local Kubernetes cluster** (needs Docker, [k3d](https://k3d.io) and kubectl):
+
 ```bash
-npm test       # 37 tests: import, isolation, search, MCP, guardrails, descriptions
-npm run eval   # the three suites with real models; exits 1 below the thresholds
+scripts/k8s-up.sh            # cluster, image, secrets, deploy, smoke test
+kubectl -n vitrine get pods  # http://vitrine.localhost:8080
+k3d cluster delete vitrine   # remove everything
 ```
+
+**Without containers**, as in the original project: `npm install && npm run dev` (Postgres runs in WebAssembly).
+
+```bash
+npm test       # 43 tests, including the database driver and readiness checks
+npm run eval   # the three eval suites with real models
+```
+
+## Limits
+
+- **Rate limits live in each pod's memory.** With two pods, a visitor gets up to twice the per-minute limit. The daily quotas are in Postgres and shared. A shared store (Redis) would fix it; for a demo it is a documented trade-off.
+- **One Postgres pod.** No replication or automatic backups in the cluster; production uses Neon, which has both.
+- **The Space sleeps** after two days without visits, and the first request after that waits for it to start.
 
 ## Built with AI
 
-Written with a coding agent. [`docs/AI-LOG.md`](docs/AI-LOG.md) records what it got wrong, [`docs/CONCEITOS.md`](docs/CONCEITOS.md) is a study guide in Portuguese, and [`docs/VIDEO.md`](docs/VIDEO.md) is the script for the demo video.
+Written with a coding agent. [`docs/AI-LOG.md`](docs/AI-LOG.md) records what it got wrong; [`docs/CONCEITOS.md`](docs/CONCEITOS.md) is a study guide in Portuguese on Docker, Kubernetes and CI/CD as used here.
 
 ## License
 
