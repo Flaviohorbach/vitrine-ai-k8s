@@ -118,8 +118,12 @@ export function createMcpEndpoint({ getDb, embedQuery, allowedHostnames, rateLim
   };
 }
 
-/** The hostnames this deployment answers on. */
+/**
+ * The hostnames this deployment answers on: Vercel's own variables, plus
+ * PUBLIC_HOSTNAMES (comma-separated) for a container or a cluster's Ingress.
+ */
 export function deploymentHostnames(env: NodeJS.ProcessEnv = process.env): string[] {
-  const urls = [env.VERCEL_PROJECT_PRODUCTION_URL, env.VERCEL_URL, env.VERCEL_BRANCH_URL].filter(Boolean) as string[];
+  const extra = (env.PUBLIC_HOSTNAMES ?? "").split(",").map((host) => host.trim()).filter(Boolean);
+  const urls = [env.VERCEL_PROJECT_PRODUCTION_URL, env.VERCEL_URL, env.VERCEL_BRANCH_URL, ...extra].filter(Boolean) as string[];
   return [...new Set([...urls.map((url) => url.split(":")[0]!), "localhost", "127.0.0.1"])];
 }

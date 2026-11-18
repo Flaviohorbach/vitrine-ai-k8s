@@ -1,7 +1,8 @@
 /**
  * The only thing the app needs from a database: run SQL with parameters and
  * get rows back. Postgres + pgvector in both implementations (from project 6):
- *  - production: Neon, serverless Postgres over HTTP;
+ *  - Neon, serverless Postgres over HTTP;
+ *  - any other Postgres (Docker Compose, Kubernetes) over TCP with `pg`;
  *  - local and tests: PGlite, Postgres compiled to WebAssembly, inside Node.
  */
 export interface Db {
@@ -66,6 +67,17 @@ export function findDatabaseUrl(env: Record<string, string | undefined>): string
   return key ? env[key] : undefined;
 }
 
+/**
+ * Neon's serverless driver talks HTTP and only works with Neon. Anything else
+ * (a container, a cluster) gets the standard TCP driver. DATABASE_DRIVER
+ * overrides the guess.
+ */
+export function databaseDriver(url: string, override = process.env.DATABASE_DRIVER): "neon" | "pg" {
+  if (override === "neon" || override === "pg") return override;
+  const host = URL.canParse(url) ? new URL(url).hostname : "";
+  return host.endsWith(".neon.tech") ? "neon" : "pg";
+}
+
 async function createPglite(dataDir?: string): Promise<Db> {
   const [{ PGlite }, { vector }] = await Promise.all([import("@electric-sql/pglite"), import("@electric-sql/pglite-pgvector")]);
   const pg = new PGlite({ dataDir, extensions: { vector } });
@@ -75,10 +87,15 @@ async function createPglite(dataDir?: string): Promise<Db> {
 async function connect(): Promise<Db> {
   const url = findDatabaseUrl(process.env);
   let db: Db;
-  if (url) {
+  if (url && databaseDriver(url) === "neon") {
     const { neon } = await import("@neondatabase/serverless");
     const sql = neon(url);
     db = { query: async (text, params = []) => (await sql.query(text, params)) as never };
+  } else if (url) {
+    // A regular Postgres server: the one in Docker Compose or in the cluster.
+    const { Pool } = (await import("pg")).default;
+    const pool = new Pool({ connectionString: url, max: Number(process.env.DATABASE_POOL_SIZE ?? 5) });
+    db = { query: async (text, params = []) => (await pool.query(text, params)).rows as never };
   } else if (process.env.VERCEL) {
     throw new Error("DATABASE_URL não configurada. Conecte um banco Neon ao projeto na Vercel e faça o redeploy.");
   } else {

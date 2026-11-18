@@ -1,6 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // A self-contained server in .next/standalone: the Docker image ships it
+  // without node_modules or the source.
+  output: "standalone",
   turbopack: {
     rules: {
       "*.css": {
