@@ -1,0 +1,189 @@
+name: Pipeline
+
+# One image, tested before anyone runs it:
+#
+#   checks ──► image ──► cluster test (k3d) ──┐
+#        └───► evals (real models, main only) ─┴─► publish to GHCR ──► deploy
+#
+# The image is built once, saved as a file, and that exact file is what the
+# cluster test runs and what gets published. Nothing is pushed to the registry
+# or deployed unless the cluster test and the evals pass. Pull requests stop
+# after the cluster test.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+
+  image:
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image (layers cached between runs)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: vitrine-ai:local
+          build-args: APP_VERSION=${{ github.sha }}
+          outputs: type=docker,dest=/tmp/vitrine-ai.tar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: /tmp/vitrine-ai.tar
+          retention-days: 3
+
+  cluster-test:
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: /tmp
+      - run: docker load -i /tmp/vitrine-ai.tar
+      - name: Install k3d
+        run: curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/v5.8.3/install.sh | TAG=v5.8.3 bash
+      - name: Create a throwaway cluster (k3s, 1 server + 1 agent)
+        run: k3d cluster create vitrine --agents 1 --port "8080:80@loadbalancer" --wait
+      - run: k3d image import vitrine-ai:local --cluster vitrine
+      # No model keys here: the smoke test makes no model calls, and the free
+      # quota is kept for the evals. This also creates the namespace.
+      - run: scripts/k8s-secrets.sh
+      - name: Check the manifests against the cluster's API
+        run: kubectl apply -k k8s/local --dry-run=server
+      - run: kubectl apply -k k8s/local
+      - run: kubectl -n vitrine rollout status statefulset/postgres --timeout=180s
+      - run: kubectl -n vitrine rollout status deployment/vitrine --timeout=300s
+      - name: Smoke test through the Ingress
+        env:
+          EXPECT_VERSION: ${{ github.sha }}
+        run: scripts/smoke-test.sh http://127.0.0.1:8080 vitrine.localhost
+      - name: Kill a pod and check the store keeps answering
+        run: |
+          pod="$(kubectl -n vitrine get pods -l app.kubernetes.io/name=vitrine -o jsonpath='{.items[0].metadata.name}')"
+          kubectl -n vitrine delete pod "$pod" --wait=false
+          for i in $(seq 1 15); do
+            curl -fsS -o /dev/null -H "Host: vitrine.localhost" http://127.0.0.1:8080/api/ready
+            sleep 1
+          done
+          kubectl -n vitrine rollout status deployment/vitrine --timeout=120s
+          echo "15 requests answered while a pod was replaced"
+      - name: Show the cluster state if anything failed
+        if: failure()
+        run: |
+          kubectl -n vitrine get all,ingress,pvc
+          kubectl -n vitrine describe pods
+          kubectl -n vitrine logs -l app.kubernetes.io/name=vitrine --tail=100 --prefix
+
+  evals:
+    needs: checks
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # About 50 model calls on the free tier. Fails closed: if the models are
+      # down or out of quota, nothing is published.
+      - run: npm run eval
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: evals/results.json
+
+  publish:
+    needs: [cluster-test, evals]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: /tmp
+      - run: docker load -i /tmp/vitrine-ai.tar
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the tested image, tagged with the commit
+        id: push
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="sha-${GITHUB_SHA::7}"
+          docker tag vitrine-ai:local "$repo:$tag"
+          docker tag vitrine-ai:local "$repo:latest"
+          docker push "$repo:$tag"
+          docker push "$repo:latest"
+          echo "image=$repo:$tag" >> "$GITHUB_OUTPUT"
+
+  # Production: a Hugging Face Space (free, no card) that runs the published
+  # image. The Space holds only a one-line Dockerfile pointing at the commit's
+  # tag; its secrets (database, model key) live in the Space settings.
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Point the Space at the new image
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ vars.HF_SPACE }}
+          IMAGE: ${{ needs.publish.outputs.image }}
+        run: |
+          dir="$(mktemp -d)"
+          cp deploy/space/README.md "$dir/README.md"
+          printf 'FROM %s\n' "$IMAGE" > "$dir/Dockerfile"
+          cd "$dir"
+          git init -q -b main
+          git add -A
+          git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" commit -q -m "Deploy $IMAGE"
+          git push -q --force "https://user:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE}" main
+          echo "Space ${HF_SPACE} now runs ${IMAGE}"
+      # Waits until the Space answers with this commit's version, so the old
+      # container still running during the restart cannot pass the test.
+      - name: Smoke test production
+        env:
+          SMOKE_ATTEMPTS: "150"
+          EXPECT_VERSION: ${{ github.sha }}
+        run: scripts/smoke-test.sh "${{ vars.PRODUCTION_URL }}"
