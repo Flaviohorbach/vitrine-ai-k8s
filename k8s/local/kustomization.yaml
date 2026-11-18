@@ -1,0 +1,21 @@
+# The cluster on your machine (k3d) and the one CI creates for each run.
+# The image is built locally and imported into the cluster, never pulled.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base
+images:
+  - name: vitrine-ai
+    newName: vitrine-ai
+    newTag: local
+patches:
+  - target: { kind: Deployment, name: vitrine }
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent
+  - target: { kind: ConfigMap, name: vitrine-config }
+    patch: |
+      - op: replace
+        path: /data/PUBLIC_HOSTNAMES
+        value: vitrine.localhost,localhost

@@ -1,0 +1,16 @@
+# HTTP entry from outside the cluster. k3s ships the Traefik ingress controller.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vitrine
+spec:
+  rules:
+    - host: vitrine.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: vitrine
+                port: { name: http }
