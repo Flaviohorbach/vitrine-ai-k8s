@@ -1,0 +1,19 @@
+# Secrets never enter the image: they come from the environment at runtime.
+.env*
+!.env.example
+
+# Rebuilt inside the image.
+node_modules
+.next
+*.tsbuildinfo
+next-env.d.ts
+
+# Local data and things the server does not need.
+.data
+.git
+.github
+.vercel
+k8s
+docs
+*.md
+!AGENTS.md
